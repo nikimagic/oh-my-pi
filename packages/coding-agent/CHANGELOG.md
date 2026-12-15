@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Limit the live transcript to recent compaction segments with `display.compactionHistoryLimit` when `display.collapseCompacted` is off ([#21358](https://github.com/can1357/oh-my-pi/issues/21358)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes
