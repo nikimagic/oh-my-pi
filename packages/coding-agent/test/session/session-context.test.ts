@@ -79,6 +79,79 @@ function shape(messages: AgentMessage[]): string[] {
 
 const transcript: BuildSessionContextOptions = { transcript: true };
 
+describe("live compaction history window", () => {
+	const compact = (firstKeptEntryId: string, method = "remote") => ({
+		entry: { type: "compaction", summary: "summary", tokensBefore: 234, firstKeptEntryId, method },
+	});
+	const limited = (limit: number): BuildSessionContextOptions => ({ transcript: true, compactionHistoryLimit: limit });
+	const run = (entries: SessionEntry[], options: BuildSessionContextOptions) =>
+		shape(buildSessionContext(entries, undefined, undefined, options).messages);
+
+	it("shows the requested number of recent boundaries and moves the window on the next compaction", () => {
+		const entries = chain(user("a"), compact("e0"), user("b"), compact("e2"), user("c"), compact("e4"), user("d"));
+		expect(run(entries.slice(0, 5), limited(2))).toEqual([
+			"compactionSummary",
+			"user:b",
+			"compactionSummary",
+			"user:c",
+		]);
+		expect(run(entries, limited(2))).toEqual(["compactionSummary", "user:c", "compactionSummary", "user:d"]);
+		expect(run(entries, limited(0))).toEqual(run(entries, transcript));
+		expect(run(entries, limited(8))).toEqual(run(entries, transcript));
+	});
+
+	it("leaves model replay, collapsed mode and full export independent of the live limit", () => {
+		const entries = chain(user("earlier"), user("kept"), compact("e1"), user("later"));
+		expect(run(entries, { compactionHistoryLimit: 1 })).toEqual(run(entries, {}));
+		expect(run(entries, { ...limited(1), collapseCompactedHistory: true })).toEqual([
+			"user:kept",
+			"compactionSummary",
+			"user:later",
+		]);
+		expect(run(entries, limited(1))).toEqual(["compactionSummary", "user:later"]);
+		expect(run(entries, transcript)).toEqual(["user:earlier", "user:kept", "compactionSummary", "user:later"]);
+	});
+
+	it("does not resurrect pre-clear messages when the window is longer than the new session", () => {
+		const entries = chain(user("old"), compact("e0"), { entry: { type: "reset_boundary" } }, user("fresh"));
+		expect(run(entries, limited(3))).toEqual(["user:fresh"]);
+		expect(run(entries, transcript)).toContain("user:old");
+	});
+
+	it("counts a snapcompact rescue pair only once", () => {
+		const snap = compact("e2", "snapcompact");
+		const entries = chain(user("old"), compact("e0"), user("keep"), snap, snap, user("latest"));
+		expect(run(entries, limited(2))).toEqual(["compactionSummary", "user:keep", "compactionSummary", "user:latest"]);
+	});
+
+	it("keeps the initiating request and matching tool call when a cut falls inside a turn", () => {
+		const entries = chain(
+			user("old"),
+			user("question"),
+			assistant("toolUse", [toolCall("t")]),
+			compact("e2"),
+			syntheticResult("t"),
+			assistant("stop", [{ type: "text", text: "done" }]),
+		);
+		expect(run(entries, limited(1))).toEqual([
+			"user:question",
+			"assistant:toolUse",
+			"compactionSummary",
+			"toolResult",
+			"assistant:stop",
+		]);
+	});
+
+	it("uses the selected path without counting a compaction on a sibling branch", () => {
+		const entries = chain(user("root"), compact("e0"), user("one"), compact("e2"), user("other"));
+		entries[4].parentId = "e1";
+		expect(shape(buildSessionContext(entries, "e4", undefined, limited(1)).messages)).toEqual([
+			"compactionSummary",
+			"user:other",
+		]);
+	});
+});
+
 describe("buildSessionContext experimental rollover", () => {
 	const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;
 	const userOrder = (messages: AgentMessage[]) =>

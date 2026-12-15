@@ -238,6 +238,8 @@ export interface BuildSessionContextOptions {
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
+	compactionHistoryLimit?: number;
 	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
@@ -277,7 +279,10 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
-export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+export interface TranscriptSessionContextOptions extends Pick<
+	BuildSessionContextOptions,
+	"collapseCompactedHistory" | "compactionHistoryLimit"
+> {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier
@@ -426,6 +431,41 @@ export function getReadableCompactionEntry(
 		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
 	}
 	return null;
+}
+
+/** A frame rescue immediately supersedes its snapcompact marker. Count only the visible one. */
+function replacedSnapcompact(entry: CompactionEntry, next: SessionEntry | undefined): boolean {
+	return (
+		next?.type === "compaction" &&
+		entry.method === "snapcompact" &&
+		next.method === "snapcompact" &&
+		next.parentId === entry.id &&
+		next.firstKeptEntryId === entry.firstKeptEntryId &&
+		next.tokensBefore === entry.tokensBefore
+	);
+}
+
+/** Limit live display only. Preserve an interrupted turn, including its request and tool calls. */
+function transcriptWindowStart(path: readonly SessionEntry[], limit: number, reset: number): number {
+	if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+	const floor = reset + 1;
+	for (let i = path.length - 1; i >= floor; i--) {
+		const entry = path[i];
+		if (entry.type !== "compaction" || replacedSnapcompact(entry, path[i + 1])) continue;
+		if (--limit > 0) continue;
+		for (let j = i + 1; j < path.length; j++) {
+			const following = path[j];
+			if (isUserRequestEntry(following)) return i;
+			if (following.type !== "message") continue;
+			if (following.message.role !== "assistant" && following.message.role !== "toolResult") continue;
+			for (let k = i - 1; k >= floor; k--) {
+				if (isUserRequestEntry(path[k])) return k;
+			}
+			return floor;
+		}
+		return i;
+	}
+	return floor;
 }
 
 export function buildSessionContext(
@@ -699,21 +739,18 @@ export function buildBranchContext(
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them. An immediate frame-rescue replacement is
 		// the same compaction point and supersedes its source entry below.
-		for (let index = 0; index < path.length; index++) {
+		const start = transcriptWindowStart(path, options.compactionHistoryLimit ?? 0, resetBoundaryIdx);
+		// Hidden entries still determine whether the next assistant row reports a cache reset.
+		for (let i = 0; i < start; i++) {
+			const entry = path[i];
+			handleEntryResetTracking(entry);
+			if (entry.type === "message") trackMessageCacheState(entry.message);
+		}
+		for (let index = start; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
-				const replacement = path[index + 1];
-				if (
-					replacement?.type === "compaction" &&
-					entry.method === "snapcompact" &&
-					replacement.method === "snapcompact" &&
-					replacement.parentId === entry.id &&
-					replacement.firstKeptEntryId === entry.firstKeptEntryId &&
-					replacement.tokensBefore === entry.tokensBefore
-				) {
-					continue;
-				}
+				if (replacedSnapcompact(entry, path[index + 1])) continue;
 				const active = entry.id === compaction?.id;
 				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
 				pushMessage(
